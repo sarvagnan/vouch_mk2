@@ -2,13 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
+
 from vouch_mk2.core.model import EvidenceKind, EvidencePolicy, TestOutcome, TestReport
 from vouch_mk2.ir.schema import Violation
 
 
 JUNIT_TOKEN = "{junit}"
+READS_TOKEN = "{reads}"
 REPORT_REQUIRED = Violation(
     "evidence.report-required", "the bound evidence policy requires a JUnit report",
+)
+READS_REPORT_REQUIRED = Violation(
+    "evidence.reads-report-required", "the bound evidence command requires a reads report",
 )
 _FAILED_OUTCOMES = frozenset({TestOutcome.FAILED, TestOutcome.ERROR})
 
@@ -17,6 +23,15 @@ def requires_report(policy: EvidencePolicy, kind: EvidenceKind) -> bool:
     return any(JUNIT_TOKEN in argument for argument in policy.command) or (
         policy.reports_required and kind in {EvidenceKind.RED, EvidenceKind.GREEN}
     )
+
+
+def count_token(argv: Iterable[str], token: str) -> int:
+    return sum(argument.count(token) for argument in argv)
+
+
+def requires_reads_report(policy: EvidencePolicy) -> bool:
+    """A pack frozen before D-64 may repeat the token, which then stays literal."""
+    return count_token(policy.command, READS_TOKEN) == 1
 
 
 def report_policy_violation(

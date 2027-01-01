@@ -104,7 +104,9 @@ Run `python3 vouch.lock status --root .vouch --json` for counts and store policy
 Run `python3 vouch.lock show-evidence --root .vouch --json` to read recorded evidence oldest
 first for each non-superseded unit, or add `--unit NAME@VERSION` to read one exact version,
 including a superseded version. This example records a failing pytest run for one greeter test,
-then a passing run for both greeter tests after a fix. Both runs used `--junit-report`.
+then a passing run for both greeter tests after a fix. Both runs used `--junit-report` and
+`--reads-report`. The reads came from mk2's own recorder, `scripts/reads_hook`, copied into the
+project and put on `PYTHONPATH`; it is not part of `vouch.lock`.
 
 ```json
 {
@@ -113,32 +115,62 @@ then a passing run for both greeter tests after a fix. Both runs used `--junit-r
     {
       "chain_error": "",
       "current_pack_green": true,
-      "current_test_set": "ad2c53f36dc9182e879a40866f35ca1782bc286dd94b5a5a4d74cf368fed36f8",
+      "current_test_set": "248b8e3d92cd28a277cfcf4164df0e1ddb63171086daa72c4b924e323efe1a13",
       "notes": [
         "GREEN ran a different command from RED"
       ],
+      "reads": {
+        "compared_with_red": true,
+        "listed": 4,
+        "unbound": [
+          {
+            "path": "greeter.py",
+            "since_red": "changed",
+            "test_side": false
+          },
+          {
+            "path": "pyproject.toml",
+            "since_red": "unchanged",
+            "test_side": true
+          },
+          {
+            "path": "tests/conftest.py",
+            "since_red": "unchanged",
+            "test_side": true
+          }
+        ],
+        "unlisted": {
+          "ignored": 2,
+          "outside": 277,
+          "store": 0,
+          "unreadable": 3,
+          "untracked": 0
+        }
+      },
       "records": [
         {
-          "command": "python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py::test_greets_by_name",
+          "command": "env 'READS_OUT={reads}' python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py::test_greets_by_name",
           "counts": "red",
-          "digest": "dff3b16103a657adc1c81053902891ebe9df117ce42e3445bf3f3b18fa29a4f8",
+          "digest": "ed16f8303d0707c6f7c603116cc7fc580298e5f75a1992dde6d8843fac772f69",
           "kind": "red",
           "outcome": "tests-failed",
-          "recorded_at": "2026-11-22T15:48:30+00:00",
+          "reads_report": "4d0778f70660a935af4be4df089955f7f6df79f631cd6eef1302a6d914c0e80d",
+          "recorded_at": "2027-01-01T13:50:26+00:00",
           "sequence": 1,
           "test_report": "91300c3a9e2f6e68ad75c7e89d722bca4ef899064a37a0c57619c25d5bd04e75",
-          "test_set": "ad2c53f36dc9182e879a40866f35ca1782bc286dd94b5a5a4d74cf368fed36f8"
+          "test_set": "248b8e3d92cd28a277cfcf4164df0e1ddb63171086daa72c4b924e323efe1a13"
         },
         {
-          "command": "python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py",
+          "command": "env 'READS_OUT={reads}' python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py",
           "counts": "green",
-          "digest": "03e1d49c1a82265a89271e8649d8d9b7a82dc7e2572c6bf4b9da42ed7c3882f1",
+          "digest": "1affee3d34c547fc2607f41720fc79ba9027fa48014ff2c6b2a109f4c1ca72a9",
           "kind": "green",
           "outcome": "tests-passed",
-          "recorded_at": "2026-11-22T15:48:30+00:00",
+          "reads_report": "7c5d8a67ce25b5c7c0afb6657c1f1a254f0c86ba926769fb3bf7cbd6e93c269c",
+          "recorded_at": "2027-01-01T13:50:31+00:00",
           "sequence": 2,
           "test_report": "d475ea96cd4dd1bfe075595cba3480ffedf5a056ef8a59f4b16666ed8b26c5ed",
-          "test_set": "ad2c53f36dc9182e879a40866f35ca1782bc286dd94b5a5a4d74cf368fed36f8"
+          "test_set": "248b8e3d92cd28a277cfcf4164df0e1ddb63171086daa72c4b924e323efe1a13"
         }
       ],
       "status": "in-progress",
@@ -167,8 +199,18 @@ GREEN report's IDs relative to the RED report's and is one of `equal`, `superset
 IDs with `failed` or `error` in RED and no `passed` outcome in GREEN, including IDs absent
 from GREEN.
 
+`reads_report` is the digest of the stored reads report or an empty string. `reads` is null unless
+a GREEN is marked and has a reads report. Its `listed` and `unlisted` come from that report: the
+number of tracked files it names with a hash, and how many other listed paths fell in each class.
+`unbound` lists by path each file in either marked report that no current pack of a
+non-superseded unit contains. `compared_with_red` says whether the marked RED has a reads report.
+If it has, `since_red` is `changed`, `unchanged`, `added` (only GREEN's report lists the file) or
+`removed` (only RED's does). Otherwise only GREEN's files appear and `since_red` is empty.
+`test_side` marks a file below the directory of one of the unit's bound test files, unless that is
+the project root, and runner configuration such as `conftest.py` or `pyproject.toml`.
+
 If a chain is unreadable, its unit has a nonempty `chain_error`, empty `records` and `notes`,
-a null `test_comparison`, and the snapshot's `current_pack_green` value. The CLI prints the document and exits 1 if it
+a null `test_comparison`, a null `reads`, and the snapshot's `current_pack_green` value. The CLI prints the document and exits 1 if it
 contains any chain error. An unknown `--unit` exits 2 and names the requested unit on stderr.
 
 ## Lifecycle `--json`
@@ -206,9 +248,11 @@ engine and print a message instead of this JSON envelope.
 }
 ```
 
-The accepted `record-evidence --json` receipt for the GREEN above contains a format-3 record
-and its `test_report` digest. A recording without `--junit-report` has format 2 and an empty
-`test_report` string in the receipt. In JSON mode, the child's stdout goes to stderr.
+The accepted `record-evidence --json` receipt for the GREEN above contains a format-4 record
+with its `reads_report` and `test_report` digests. A recording with only `--reads-report` also has
+format 4, and its `test_report` is an empty string. One with only `--junit-report` has format 3,
+and one with neither option has format 2. The receipt shows an empty string for each report the
+recording did not use. In JSON mode, the child's stdout goes to stderr.
 
 ```json
 {
@@ -216,15 +260,16 @@ and its `test_report` digest. A recording without `--junit-report` has format 2 
   "events": [
     {
       "event": "evidence-recorded",
-      "event_digest": "03e1d49c1a82265a89271e8649d8d9b7a82dc7e2572c6bf4b9da42ed7c3882f1",
+      "event_digest": "1affee3d34c547fc2607f41720fc79ba9027fa48014ff2c6b2a109f4c1ca72a9",
       "evidence": {
-        "command_line": "python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py",
-        "evidence_format": 3,
+        "command_line": "env 'READS_OUT={reads}' python3 -m pytest -q '--junitxml={junit}' tests/test_greeter.py",
+        "evidence_format": 4,
         "kind": "green",
         "outcome": "tests-passed",
-        "pack_digest": "ad2c53f36dc9182e879a40866f35ca1782bc286dd94b5a5a4d74cf368fed36f8",
-        "parent": "dff3b16103a657adc1c81053902891ebe9df117ce42e3445bf3f3b18fa29a4f8",
-        "recorded_at": "2026-11-22T15:48:30+00:00",
+        "pack_digest": "248b8e3d92cd28a277cfcf4164df0e1ddb63171086daa72c4b924e323efe1a13",
+        "parent": "ed16f8303d0707c6f7c603116cc7fc580298e5f75a1992dde6d8843fac772f69",
+        "reads_report": "7c5d8a67ce25b5c7c0afb6657c1f1a254f0c86ba926769fb3bf7cbd6e93c269c",
+        "recorded_at": "2027-01-01T13:50:31+00:00",
         "sequence": 2,
         "test_report": "d475ea96cd4dd1bfe075595cba3480ffedf5a056ef8a59f4b16666ed8b26c5ed",
         "unit": {

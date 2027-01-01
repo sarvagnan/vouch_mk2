@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from typing import TypedDict
 
 from vouch_mk2.ir.schema import Tier
 
@@ -117,9 +118,12 @@ class EvidenceEvent:
     pack_digest: str = ""
     evidence_format: int = 2
     test_report: str = ""
+    reads_report: str = ""
 
 
 TEST_REPORT_EVIDENCE_FORMAT = 3
+# A record with a reads report; its test report is optional (D-64).
+READS_REPORT_EVIDENCE_FORMAT = 4
 
 
 class TestOutcome(Enum):
@@ -130,6 +134,23 @@ class TestOutcome(Enum):
 
 
 type TestReport = dict[str, TestOutcome]
+
+
+class UnlistedReads(TypedDict):
+    """How many listed paths each class holds that a reads report only counts."""
+
+    ignored: int
+    outside: int
+    store: int
+    unreadable: int
+    untracked: int
+
+
+class ReadsReport(TypedDict):
+    """The Git-tracked files a command listed, with their SHA-256, and the other counts."""
+
+    files: dict[str, str]
+    unlisted: UnlistedReads
 
 
 @dataclass(frozen=True, slots=True)

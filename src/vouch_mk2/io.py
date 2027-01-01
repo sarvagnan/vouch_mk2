@@ -8,6 +8,8 @@ from __future__ import annotations
 import os
 import secrets
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 
 from vouch_mk2.store.errors import StoreError
 
@@ -40,6 +42,34 @@ def read_regular_nofollow(path: str, purpose: str) -> bytes | None:
                 raise StoreError(f"{path}: cannot read {purpose}: {error}") from error
     finally:
         os.close(fd)
+
+
+@contextmanager
+def open_report(path: str, purpose: str, max_bytes: int) -> Iterator[int]:
+    """Open a report an evidence command left in its private directory.
+
+    Neither the directory nor the file may be a symlink, and opening never blocks. A file
+    can still grow past the size checked here, so the caller bounds its own reads.
+    """
+    directory, filename = os.path.split(path)
+    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if not stat.S_ISREG(os.stat(filename, dir_fd=directory_fd, follow_symlinks=False).st_mode):
+            raise StoreError(f"{purpose} must be a regular file")
+        fd = os.open(
+            filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd,
+        )
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                raise StoreError(f"{purpose} must be a regular file")
+            if info.st_size > max_bytes:
+                raise StoreError(f"{purpose} exceeds the {max_bytes}-byte artifact bound")
+            yield fd
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory_fd)
 
 
 def write_atomic(path: str, data: bytes, mode: int, purpose: str) -> None:

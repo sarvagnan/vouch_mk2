@@ -6,14 +6,13 @@ The binding procedure for every forward change to Vouch mk2: each change is a un
 mk2's own lifecycle (D-11). D-11 exempts `DECISIONS.md` entries, prose edits with no test binding
 and no behavioral claim, housekeeping (this file, `docs/usage-log.md`, the beads export, the
 README test count), and the dogfood store's own lifecycle commands. The user picks the model
-for each role (D-27). Implementation and review run on Codex quota, which is plentiful; Claude's
-is scarce.
+for each role (D-27). Planning and implementation run on Claude quota, review on Codex.
 
 | Role | Who | Owns |
 |---|---|---|
-| Acceptance owner / planner | Claude (Opus 5.5, the main session) | plan, beads, decision records, **the pack**, adjudication of deviations, the final pass, publish, commit |
-| Implementer | GPT 6.2 Sol (T3 `delegate_task`: provider `codex`, model `gpt-6.2-sol`, `reasoningEffort: high`) | implementation against a frozen pack; raises deviations; owns and closes its implementation bead |
-| Reviewer | GPT 6.2 Astra (T3 `delegate_task`: provider `codex`, model `gpt-6.2-astra`) | reproduces defects in the uncommitted diff, ranked, with minimal fixes; novel attacks on the riskiest surface |
+| Acceptance owner / planner | Claude (Opus 5.6, the main session) | plan, beads, decision records, **the pack**, adjudication of deviations, the final pass, publish, commit |
+| Implementer | Claude Opus 5.6, in its own task (T3 `delegate_task`: provider `claudeAgent`, model `claude-opus-5-6`, `effort: high`) | implementation against a frozen pack; raises deviations; owns and closes its implementation bead |
+| Reviewer | GPT 6.3 Astra (T3 `delegate_task`: provider `codex`, model `gpt-6.3-astra`) | reproduces defects in the uncommitted diff, ranked, with minimal fixes; novel attacks on the riskiest surface |
 | Decider | the user | contract-conflict deviations, D-numbered decisions, `git push`, merging pull requests, `bd sync` |
 
 The planner never implements a unit it wrote the pack for, the implementer never edits a pack,
@@ -30,7 +29,7 @@ unit in flight at a time, so `main` rarely moves while a branch is open.
 2. Create the beads:
    - `<epic>`: the outcome (for example `bd4`, "first usable release");
    - `<epic>.<n>`: one per unit, assigned `claude`, `in_progress` once the pack is written;
-   - `<epic>.<n>.1`: "Implement `<unit>@<v>` against frozen pack/1", assigned `sol`. Only Sol
+   - `<epic>.<n>.1`: "Implement `<unit>@<v>` against frozen pack/1", assigned `implementer`. Only it
      closes it (`bd close … --reason`). Review, final pass and publish close with the unit bead.
 
 Beads is the task list and `docs/usage-log.md` the cost ledger; nothing lives only in chat.
@@ -47,6 +46,8 @@ Beads is the task list and `docs/usage-log.md` the cost ledger; nothing lives on
    and `pyrefly check tests/test_<unit>.py` errors only on names not yet implemented. Read each
    failure and each guard's pass: it must be for the reason the spec states (D-44).
    Also run `tests/test_strict_types.py` and `tests/test_doc_binding.py` on the pack.
+   Before the freeze, the owner also runs `uv run python scripts/unbound_reads.py
+   tests/test_<unit>.py` and binds any fixture it lists that holds expected results.
 4. Check test quality before the freeze (D-44):
    - Test at the standing seams (below). Adding a seam, crossing a purity boundary (D-1) or
      testing an internal is a question for the user.
@@ -63,10 +64,14 @@ Beads is the task list and `docs/usage-log.md` the cost ledger; nothing lives on
 (`formal/`, pure); `Store` and its strict codec (commit, merge, upgrade, the event log); checks,
 `verify` and projections; transports (the CLI, the lock, the generated and the dogfood CI
 workflows).
-5. Freeze in the dogfood store: `specify → freeze <pack> → mark-ready → start`, with pack
+5. Every pack carries an evidence policy, `packs/<unit>-<v>.evidence.json` with
+   `{"evidence_format": 1, "reports": "required"}` (D-54, D-64), so RED and GREEN are recorded with
+   `--junit-report` and `--junitxml={junit}`. It binds fixtures that hold expected results, but not
+   `pyproject.toml` or `tests/conftest.py`, whose every later edit would force a rebind.
+   Freeze in the dogfood store: `specify → freeze <pack> → mark-ready → start`, with pack
    version `"<unit>-pack/<n>@" + sha256(b"vouch-mk2/pack\0"+spec+b"\0"+tests)[:16]`.
-6. Record RED #1 through the harness: `record-evidence … --kind red -- pytest
-   tests/test_<unit>.py -q`. Then `mark-open-in-ci --name <unit> --reason …` (the store's
+6. Record RED #1 through the harness: `record-evidence … --kind red --junit-report --
+   pytest tests/test_<unit>.py -q "--junitxml={junit}"`. Then `mark-open-in-ci --name <unit> --reason …` (the store's
    strict CI policy fails `check.ci-policy` for an unfinished unit without one, and `publish`
    clears it), `advance-anchor`, `generate`, and `check --ci`. The store's anchor mode is `ci`,
    so a locally advanced anchor carries no workflow run claim. Every mechanical row must be PASS
@@ -82,16 +87,16 @@ workflows).
    Pull-request CI runs the gates and merge check jobs. The dogfood check and the walkthrough run
    after the merge, which is why §6 step 3 runs them locally.
 
-## 2. Implementation (Sol, T3 delegated task)
+## 2. Implementation (Opus, T3 delegated task)
 
 Write the brief to `/tmp/codex_prompts/<unit>.md` (read-first list, hard rules, done file, bead
-id) and pass its text to one T3 `delegate_task`: provider `codex`, model `gpt-6.2-sol`, options
-`{"reasoningEffort": "high"}`, in this checkout. The planner commits. Every brief says:
+id) and pass its text to one T3 `delegate_task`: provider `claudeAgent`, model `claude-opus-5-6`,
+options `{"effort": "high"}`, in this checkout. The planner commits. Every brief says:
 
 - the pack may not be edited; on a contradiction, stop on that requirement, write
   `<unit>.DEVIATION.md`, and implement the rest;
 - leave `.vouch/`, the README count and git alone;
-- work the frozen tests in any order, grouping those that share a fix; a test Sol adds sits at a
+- work the frozen tests in any order, grouping those that share a fix; a test it adds sits at a
   seam the pack names (D-44);
 - which gates must be green;
 - write `<unit>.DONE.md`, listing every test added or changed, then `bd close <bead>`.
@@ -134,16 +139,16 @@ The DONE file is not evidence.
 
 ## 5. Review (Astra, T3 delegated task, read-only)
 
-The brief (provider `codex`, model `gpt-6.2-astra`) lists defect classes in priority order: false
+The brief (provider `codex`, model `gpt-6.3-astra`) lists defect classes in priority order: false
 refusals, fail-opens, honesty of `NOT_CHECKED` rows, formal vacuity, projection and transport
 gaps, codec strictness. It applies the test anti-patterns (implementation-coupled, tautological,
-mocks of mk2's own modules, pinned global facts) to the pack and to the tests Sol added or
+mocks of mk2's own modules, pinned global facts) to the pack and to the tests the implementer added or
 changed, and names at least one plausible defect that would pass every test (D-44); refactors are
 non-blocking suggestions. Then it asks for novel attacks on the riskiest surface, and ends:
 "Reproduce with a real snippet before reporting; write `<unit>_review.OUT.md` ranked by
 severity, then what you checked and found clean." Astra edits only that file.
 
-Fixes go to Sol in one new delegated task: the review file plus the planner's design for
+Fixes go to the implementer in one new delegated task: the review file plus the planner's design for
 anything that changes shape. The planner re-verifies as in §4 and reproduces each HIGH finding
 against the fixed tree. Astra re-checks in a new task, given its findings and the fix diff.
 
@@ -176,8 +181,8 @@ against the fixed tree. Astra re-checks in a new task, given its findings and th
 
 ## Cost rules
 
-Sol and Astra cost no Claude tokens beyond the brief and the planner's verification. Run Codex
-work as T3 delegated tasks, not through the `codex` Claude subagent wrapper (Sonnet, on the
+The implementer uses Claude quota; Astra costs none beyond the brief and the planner's
+verification. Run Codex work as T3 delegated tasks, not through the `codex` Claude subagent wrapper (Sonnet, on the
 shared session limit). Run `/code-review` at medium.
 
 ## What to watch

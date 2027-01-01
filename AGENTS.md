@@ -61,9 +61,9 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 ## Working method
 
 Every forward change to mk2 is a unit run through mk2's own lifecycle (D-11, D-27). Claude
-(Opus 5.5, the main session) plans, writes the frozen pack and publishes. GPT 6.2 Sol implements
-through a T3 delegated task and never edits the pack. GPT 6.2 Astra reviews through a T3 delegated
-task. The procedure, roles, cost rules and commands are in `docs/method.md`.
+(Opus 5.6, the main session) plans, writes the frozen pack and publishes. A separate Claude Opus 5.6
+implements through a T3 delegated task and never edits the pack. GPT 6.3 Astra reviews through a T3
+delegated task. The procedure, roles, cost rules and commands are in `docs/method.md`.
 
 ## Gates
 

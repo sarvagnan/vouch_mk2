@@ -15,6 +15,7 @@ class ArtifactKind(Enum):
     OBJECT = "object"
     EVIDENCE = "evidence"
     TEST_REPORT = "test-report"
+    READS_REPORT = "reads-report"
     BUNDLE_INVENTORY = "bundle-inventory"
     FORMAL_CERTIFICATE = "formal-certificate"
     FORMAL_TABLES = "formal-tables"

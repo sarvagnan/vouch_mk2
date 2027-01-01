@@ -701,9 +701,11 @@ def test_a_store_written_before_reads_replays_and_reencodes_unchanged(
     ):
         expected = dict(unit_then)
         expected["records"] = [
-            {**record, "test_report": ""} for record in cast(list[Json], unit_then["records"])
+            {**record, "test_report": "", "reads_report": ""}
+            for record in cast(list[Json], unit_then["records"])
         ]
         expected["test_comparison"] = None
+        expected["reads"] = None
         assert unit_now == expected
 
     project = tmp_path / "proj"
