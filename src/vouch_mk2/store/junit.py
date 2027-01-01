@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import stat
 from xml.parsers import expat
 
 from vouch_mk2.core.model import TestOutcome, TestReport
+from vouch_mk2.io import open_report
 from vouch_mk2.store.codec import MAX_TEST_REPORT_CASES, valid_test_id
 from vouch_mk2.store.errors import StoreError
 
@@ -60,32 +60,15 @@ def read_junit_report(path: str, *, max_bytes: int) -> TestReport:
     parser.EndElementHandler = end_element
     parser.StartDoctypeDeclHandler = refuse_doctype
 
-    directory, filename = os.path.split(path)
-    directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        if not stat.S_ISREG(os.stat(filename, dir_fd=directory_fd, follow_symlinks=False).st_mode):
-            raise StoreError("JUnit report must be a regular file")
-        fd = os.open(
-            filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd,
-        )
+    with open_report(path, "JUnit report", max_bytes) as fd:
         try:
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode):
-                raise StoreError("JUnit report must be a regular file")
-            too_large = f"JUnit report exceeds the {max_bytes}-byte artifact bound"
-            if info.st_size > max_bytes:
-                raise StoreError(too_large)
             remaining = max_bytes
             while chunk := os.read(fd, min(64 * 1024, remaining + 1)):
                 remaining -= len(chunk)
                 if remaining < 0:
-                    raise StoreError(too_large)
+                    raise StoreError(f"JUnit report exceeds the {max_bytes}-byte artifact bound")
                 parser.Parse(chunk, False)
             parser.Parse(b"", True)
         except (expat.ExpatError, LookupError, ValueError) as error:
             raise StoreError(f"invalid JUnit XML: {error}") from error
-        finally:
-            os.close(fd)
-    finally:
-        os.close(directory_fd)
     return report

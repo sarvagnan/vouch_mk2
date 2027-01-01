@@ -159,13 +159,40 @@ publication.
 Vouch releases that predate `--junit-report` cannot read or replay the format-3 evidence records
 created with it.
 
+`record-evidence --reads-report` stores which Git-tracked project files the command's report lists
+and the hash of each after the command exited; the list is the command's claim and can be
+incomplete, so it is not the unit's dependencies.
+For a listed file that Git does not track, the reads report adds only a count to the store, never
+the file's name or hash.
+`show-evidence` compares the unbound files the counted GREEN's reads report lists with the counted
+RED's; the comparison never blocks publication.
+A file is unbound when no current pack of a unit that is not superseded contains its path.
+Vouch releases that predate `--reads-report` cannot read or replay the format-4 evidence records
+created with it.
+
+What a reads report can miss or keep:
+- A program the recorder does not see adds nothing to the list. A file the command looked for and
+  did not find is at most counted, if it is still missing when Vouch examines it.
+- For a project file outside the store, Vouch counts the file as unreadable if its resolved
+  absolute path is longer than the system accepts, even if the command opened it by a shorter
+  relative name.
+- Hashes are taken after the command exited, so a file the command read and then changed has the
+  later hash.
+- A tracked file is hashed whatever it holds. If someone has edited a tracked file to hold a
+  short secret, its stored hash can give the secret away.
+- The names of untracked files go to standard error, not to the store. The stored command line and
+  JUnit test IDs follow their own rules and can still contain a file's name.
+
 **Command validation and argument redaction:**
 - The CLI validates the exact command descriptor before opening the store or starting the child,
   refusing an invalid one without running it.
 - `--redact-arg INDEX` (repeatable, placed before `--`) takes zero-based positions that include
   `argv[0]`, though `argv[0]` itself cannot be redacted.
 - With `--junit-report`, the child's argv has the private report path in place of the single
-  `{junit}` token. Without the option, the child receives the original argv.
+  `{junit}` token.
+- `--reads-report` does the same for the single `{reads}` token, in the same private directory.
+  Each option replaces only its own token, so without either the child receives the original
+  argv.
 - The stored descriptor uses the argv from before path substitution and shows `<redacted>`
   at the selected positions. Vouch keeps no digest of the redacted argument value.
 - Redaction covers only the stored descriptor: child output is not redacted, and neither are the

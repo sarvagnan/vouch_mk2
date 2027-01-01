@@ -45,9 +45,15 @@ from vouch_mk2.core import (
     evidence_kind_outcome_coherent,
     fold_evidence_pack_summaries,
 )
-from vouch_mk2.core.evidence_policy import REPORT_REQUIRED, report_policy_violation, requires_report
+from vouch_mk2.core.evidence_policy import (
+    READS_REPORT_REQUIRED,
+    REPORT_REQUIRED,
+    report_policy_violation,
+    requires_reads_report,
+    requires_report,
+)
 from vouch_mk2.core.events import MergeRecorded
-from vouch_mk2.core.model import EvidencePolicy, TestReport
+from vouch_mk2.core.model import EvidencePolicy, ReadsReport, TestReport
 from vouch_mk2.formal.certificate import CHECKER_VERSION, FormalCertificate
 from vouch_mk2.formal.explore import Relation, emit_tables
 from vouch_mk2.formal.invariants import INVARIANTS
@@ -61,7 +67,9 @@ from vouch_mk2.ir.schema import Verdict, Violation
 from vouch_mk2.projections import agent_context, system_map
 from vouch_mk2.projections.evidence import (
     EvidenceView,
+    ReadsComparison,
     UnitEvidenceView,
+    compare_reads,
     evidence_witnesses,
     project_unit_evidence,
 )
@@ -86,7 +94,7 @@ from vouch_mk2.store import (
     encode_snapshot,
     encode_system_map,
 )
-from vouch_mk2.store.codec import decode_raw_document, decode_test_report
+from vouch_mk2.store.codec import decode_raw_document, decode_reads_report, decode_test_report
 from vouch_mk2.store.upgrade import UpgradeRefused, upgrade_document
 from vouch_mk2.store.event_log import (
     ReplayHistory,
@@ -287,9 +295,14 @@ def _read_test_report(store: Store, digest: str) -> TestReport:
     return decode_test_report(store.get_object(ArtifactKind.TEST_REPORT, digest))
 
 
+def _read_reads_report(store: Store, digest: str) -> ReadsReport:
+    return decode_reads_report(store.get_object(ArtifactKind.READS_REPORT, digest))
+
+
 def _walk_chain(store: Store, head: EvidenceHead, *, verify_reports: bool = True) -> _ChainWalk:
     events: list[tuple[str, EvidenceEvent]] = []
     checked_reports: set[str] = set()
+    checked_reads: set[str] = set()
     digest = head.head
     expected_sequence = head.head_sequence
     for _ in range(head.head_sequence):
@@ -328,6 +341,14 @@ def _walk_chain(store: Store, head: EvidenceHead, *, verify_reports: bool = True
                     head, tuple(events), f"test report {event.test_report!r}: {error}",
                 )
             checked_reports.add(event.test_report)
+        if verify_reports and event.reads_report and event.reads_report not in checked_reads:
+            try:
+                _read_reads_report(store, event.reads_report)
+            except (OSError, StoreError) as error:
+                return _ChainWalk(
+                    head, tuple(events), f"reads report {event.reads_report!r}: {error}",
+                )
+            checked_reads.add(event.reads_report)
         digest = event.parent
         expected_sequence -= 1
     if digest != "GENESIS":
@@ -373,6 +394,37 @@ def read_comparison_red_report(
     return _report_for_event(store, latest_red)
 
 
+def read_active_pack_paths(store: Store, snapshot: Snapshot) -> frozenset[str]:
+    """Every path the current pack of a unit that is not superseded binds."""
+    return frozenset(
+        entry.path
+        for unit in snapshot.units
+        if unit.status is not UnitStatus.SUPERSEDED and unit.acceptance_pack_digest
+        for entry in decode_pack_inventory(
+            store.get_object(ArtifactKind.ACCEPTANCE_PACK, unit.acceptance_pack_digest)
+        ).entries
+    )
+
+
+def _read_reads_comparison(
+    store: Store,
+    unit: Unit,
+    red: EvidenceEvent | None,
+    green: EvidenceEvent,
+    bound_paths: frozenset[str],
+) -> ReadsComparison:
+    inventory = decode_pack_inventory(
+        store.get_object(ArtifactKind.ACCEPTANCE_PACK, unit.acceptance_pack_digest)
+    )
+    return compare_reads(
+        _read_reads_report(store, green.reads_report),
+        None if red is None or not red.reads_report
+        else _read_reads_report(store, red.reads_report),
+        bound_paths=bound_paths,
+        test_paths=[entry.path for entry in inventory.entries if entry.role == "test"],
+    )
+
+
 def read_evidence_view(
     store: Store,
     snapshot: Snapshot,
@@ -389,6 +441,7 @@ def read_evidence_view(
         units = [] if unit is None else [unit]
 
     rows: list[UnitEvidenceView] = []
+    bound_paths: frozenset[str] | None = None
     for unit in units:
         head = snapshot.evidence_head_ref(unit.ref())
         if head is None:
@@ -397,6 +450,7 @@ def read_evidence_view(
         try:
             walk = _walk_chain(store, head)
             reports: dict[str, TestReport] = {}
+            reads = None
             if not walk.error:
                 red, green = evidence_witnesses(snapshot, unit, walk.events)
                 if red is not None and green is not None and red.test_report and green.test_report:
@@ -405,11 +459,16 @@ def read_evidence_view(
                         digest: _read_test_report(store, digest)
                         for digest in {red.test_report, green.test_report}
                     }
+                if green is not None and green.reads_report:
+                    if bound_paths is None:
+                        bound_paths = read_active_pack_paths(store, snapshot)
+                    reads = _read_reads_comparison(store, unit, red, green, bound_paths)
         except (OSError, StoreError) as error:
             rows.append(project_unit_evidence(snapshot, unit, (), chain_error=f"chain read failed: {error}"))
         else:
             rows.append(project_unit_evidence(
                 snapshot, unit, walk.events, chain_error=walk.error, reports=reports,
+                reads=reads,
             ))
     return {"revision": snapshot.revision, "units": rows}
 
@@ -529,6 +588,8 @@ def _check_bound_evidence_policy(store: Store, unit: Unit, walk: _ChainWalk) -> 
                 return f"{subject}: evidence.command-not-bound: stored command differs from the bound command"
             if requires_report(policy, event.kind) and not event.test_report:
                 return f"{subject}: {REPORT_REQUIRED.code}: {REPORT_REQUIRED.detail}"
+            if requires_reads_report(policy) and not event.reads_report:
+                return f"{subject}: {READS_REPORT_REQUIRED.code}: {READS_REPORT_REQUIRED.detail}"
             if policy.reports_required and event.kind in {EvidenceKind.RED, EvidenceKind.GREEN}:
                 report = _read_test_report(store, event.test_report)
                 comparison = (
@@ -1541,6 +1602,7 @@ def record_evidence(
     run_id: str = "",
     captured_pack_digest: str | None = None,
     test_report_data: bytes | None = None,
+    reads_report_data: bytes | None = None,
 ) -> str:
     with store.write_locked():
         snapshot = store.read_snapshot()
@@ -1564,6 +1626,13 @@ def record_evidence(
             objects.append((ArtifactKind.TEST_REPORT, test_report_data))
         elif event.test_report:
             raise StoreError("evidence.test-report-invalid: report data is required")
+        if reads_report_data is not None:
+            if digest_of(ArtifactKind.READS_REPORT, reads_report_data) != event.reads_report:
+                raise StoreError("evidence.reads-report-invalid: report digest does not match evidence")
+            decode_reads_report(reads_report_data)
+            objects.append((ArtifactKind.READS_REPORT, reads_report_data))
+        elif event.reads_report:
+            raise StoreError("evidence.reads-report-invalid: report data is required")
         commit_events(
             store,
             snapshot,

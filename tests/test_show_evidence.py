@@ -42,6 +42,7 @@ UNIT_KEYS = {
     "notes",
     "chain_error",
     "test_comparison",
+    "reads",
 }
 RECORD_KEYS = {
     "sequence",
@@ -53,6 +54,7 @@ RECORD_KEYS = {
     "digest",
     "counts",
     "test_report",
+    "reads_report",
 }
 
 Json = dict[str, object]
@@ -444,6 +446,7 @@ def test_units_are_ordered_and_unbound_or_empty_units_are_unmarked(tmp_path: Pat
         "notes": [],
         "chain_error": "",
         "test_comparison": None,
+        "reads": None,
     }
 
 
@@ -688,6 +691,7 @@ def test_a_format_one_record_is_listed_with_no_test_set_and_no_mark(tmp_path: Pa
         "digest": digest,
         "counts": "",
         "test_report": "",
+        "reads_report": "",
     }]
     assert unit["current_pack_green"] is False
     assert unit["notes"] == []

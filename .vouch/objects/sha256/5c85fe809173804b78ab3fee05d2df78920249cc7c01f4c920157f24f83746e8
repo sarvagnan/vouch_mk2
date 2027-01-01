@@ -1,0 +1,1 @@
+{"actor":"claude","event":"OpenInCiMarked","event_format":2,"pack_digest":"","payload":{"name":"reads-report@1","reason":"reads-report@1 (D-64) is frozen with RED recorded; implementation in progress on unit/reads-report-1"},"prev":"7150be8fa2b2e8b22aed32b1a3fb18d8292e692c7faeb9bf193d33f08f63cf28","recorded_at":"2027-01-01T13:30:57+00:00","revision":1583,"run_id":""}

@@ -15,8 +15,8 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
-from collections.abc import Iterable, Sequence
-from contextlib import nullcontext
+from collections.abc import Iterable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext, suppress
 from enum import Enum
 from typing import Callable, Protocol, cast, get_args, get_origin, get_type_hints
 
@@ -51,12 +51,20 @@ from vouch_mk2.core import (
 from vouch_mk2.core import commands as command_module
 from vouch_mk2.core.evidence_policy import (
     JUNIT_TOKEN,
+    READS_REPORT_REQUIRED,
+    READS_TOKEN,
     REPORT_REQUIRED,
+    count_token,
     report_policy_violation,
+    requires_reads_report,
     requires_report,
 )
 from vouch_mk2.core.merge_comparison import merge_snapshot_differences
-from vouch_mk2.core.model import EvidencePolicy, TEST_REPORT_EVIDENCE_FORMAT
+from vouch_mk2.core.model import (
+    EvidencePolicy,
+    READS_REPORT_EVIDENCE_FORMAT,
+    TEST_REPORT_EVIDENCE_FORMAT,
+)
 from vouch_mk2.formal.run import FormalRun, passed, run_formal
 from vouch_mk2.git_merge import merge_git_stages
 from vouch_mk2.hook import HookError, edit_target_from_json, hook_message
@@ -88,6 +96,15 @@ from vouch_mk2.migrate import (
 )
 from vouch_mk2.mcp import run_stdio
 from vouch_mk2.projections import NextAction, next_actions, status_facts
+from vouch_mk2.projections.evidence import ReadsComparison, UnboundRead
+from vouch_mk2.reads import (
+    GitProject,
+    classify_reads,
+    hash_tracked_reads,
+    open_git_project,
+    read_listed_paths,
+    shown_name,
+)
 from vouch_mk2.store import (
     CURRENT_STATE_FORMAT,
     DEFAULT_MAX_ARTIFACT_BYTES,
@@ -98,7 +115,12 @@ from vouch_mk2.store import (
     decode_system_map,
     digest_of,
 )
-from vouch_mk2.store.codec import decode_raw_document, decode_test_report, encode_test_report
+from vouch_mk2.store.codec import (
+    decode_raw_document,
+    decode_test_report,
+    encode_reads_report,
+    encode_test_report,
+)
 from vouch_mk2.store.junit import read_junit_report
 from vouch_mk2.store.upgrade import UpgradeRefused
 from vouch_mk2.store.event_log import ci_run_id, commit_events, default_actor
@@ -149,6 +171,7 @@ class _Arguments(argparse.Namespace):
     command_argv: list[str]
     redact_arg: list[int]
     junit_report: bool
+    reads_report: bool
     tree: str
     exclude: list[str]
     tier: str
@@ -733,7 +756,8 @@ def _add_lifecycle_parsers(commands: _Subparsers) -> None:
         if command_type is command_module.RecordEvidence:
             parser.usage = (
                 "%(prog)s [-h] --root ROOT [--json] [--actor ACTOR] --unit NAME@VERSION "
-                "--kind {red,green,refactor} [--redact-arg INDEX] [--junit-report] -- <argv...>"
+                "--kind {red,green,refactor} [--redact-arg INDEX] [--junit-report] "
+                "[--reads-report [--project PATH]] -- <argv...>"
             )
             parser.epilog = (
                 "the recorded outcome is the exit status of a process this verb spawned."
@@ -759,6 +783,20 @@ def _add_lifecycle_parsers(commands: _Subparsers) -> None:
                 "--junit-report",
                 action="store_true",
                 help="collect a JUnit XML report at the private path substituted for {junit}",
+            )
+            parser.add_argument(
+                "--reads-report",
+                action="store_true",
+                help=(
+                    "collect the NUL-terminated list of files the command read at the private "
+                    "path substituted for {reads}; store hashes of those Git tracks"
+                ),
+            )
+            parser.add_argument(
+                "--project",
+                default=".",
+                metavar="PATH",
+                help="project root for --reads-report, in a Git work tree (default: current directory)",
             )
             continue
         if command_type is command_module.RecordFormalCertificate:
@@ -1123,24 +1161,50 @@ def _stream_child_stdout(command_argv: Sequence[str]) -> int:
     return process.wait()
 
 
+_TEST_REPORT_INVALID = "evidence.test-report-invalid"
+_READS_REPORT_INVALID = "evidence.reads-report-invalid"
+
+
+@contextmanager
+def _refused_as(code: str) -> Iterator[None]:
+    try:
+        yield
+    except (OSError, StoreError) as error:
+        raise StoreError(f"{code}: {error}") from error
+
+
 def _run_evidence_child(
-    command_argv: list[str], *, json_output: bool, junit_report: bool,
-) -> tuple[int, bytes | None]:
+    command_argv: list[str], *, json_output: bool, junit_report: bool, reads_report: bool,
+) -> tuple[int, bytes | None, frozenset[bytes] | None]:
+    """Return the exit status, the encoded test report and the paths of the reads report."""
     try:
         # TemporaryDirectory allocates atomically with mkdtemp and cleans up
         # even when execution, report validation, or the caller is interrupted.
         report_directory = (
-            tempfile.TemporaryDirectory(prefix="vouch-junit-") if junit_report else nullcontext()
+            tempfile.TemporaryDirectory(prefix="vouch-report-")
+            if junit_report or reads_report else nullcontext()
         )
         with report_directory as directory:
             if directory is not None:
                 # mkdtemp applies the process umask, which can only remove bits from 0700;
                 # restore the owner's bits so the child can write and Vouch can read.
                 os.chmod(directory, 0o700)
-            report_path = None if directory is None else os.path.join(directory, "report.xml")
-            child_argv = command_argv if report_path is None else [
-                argument.replace(JUNIT_TOKEN, report_path) for argument in command_argv
-            ]
+            child_argv = command_argv
+            junit_path = reads_path = None
+            report_paths: dict[str, str] = {}
+            if directory is not None and junit_report:
+                junit_path = os.path.join(directory, "report.xml")
+                report_paths[JUNIT_TOKEN] = junit_path
+            if directory is not None and reads_report:
+                reads_path = os.path.join(directory, "reads")
+                report_paths[READS_TOKEN] = reads_path
+            if report_paths:
+                # In one pass, so that a token in a substituted path stays as it is.
+                tokens = re.compile(f"({'|'.join(map(re.escape, report_paths))})")
+                child_argv = [
+                    "".join(report_paths.get(part, part) for part in tokens.split(item))
+                    for item in child_argv
+                ]
             try:
                 returncode = (
                     _stream_child_stdout(child_argv)
@@ -1149,25 +1213,57 @@ def _run_evidence_child(
                 )
             except OSError as error:
                 raise StoreError(f"cannot execute {command_argv[0]!r}: {error}") from error
-            if returncode < 0 or report_path is None:
-                return returncode, None
-            try:
-                report = read_junit_report(report_path, max_bytes=DEFAULT_MAX_ARTIFACT_BYTES)
-                data = encode_test_report(report, max_bytes=DEFAULT_MAX_ARTIFACT_BYTES)
-            except StoreError as error:
-                raise StoreError(f"evidence.test-report-invalid: {error}") from error
-            return returncode, data
+            data = paths = None
+            if returncode >= 0 and junit_path is not None:
+                with _refused_as(_TEST_REPORT_INVALID):
+                    report = read_junit_report(junit_path, max_bytes=DEFAULT_MAX_ARTIFACT_BYTES)
+                    data = encode_test_report(report, max_bytes=DEFAULT_MAX_ARTIFACT_BYTES)
+            if returncode >= 0 and reads_path is not None:
+                with _refused_as(_READS_REPORT_INVALID):
+                    paths = read_listed_paths(reads_path, max_bytes=DEFAULT_MAX_ARTIFACT_BYTES)
+            return returncode, data, paths
     except OSError as error:
-        raise StoreError(f"evidence.test-report-invalid: {error}") from error
+        code = _TEST_REPORT_INVALID if junit_report else _READS_REPORT_INVALID
+        raise StoreError(f"{code}: {error}") from error
+
+
+def _shown_names(names: Sequence[str]) -> str:
+    shown = ", ".join(shown_name(name) for name in names[:10])
+    return shown if len(names) <= 10 else f"{shown}, and {len(names) - 10} more"
+
+
+def _collect_reads(
+    paths: frozenset[bytes], project: GitProject, *, directory: str, store_root: str,
+) -> bytes:
+    """Encode the reads report and name the untracked files, which it only counts."""
+    reads = classify_reads(paths, project, directory=directory, store_root=store_root)
+    data = encode_reads_report(
+        hash_tracked_reads(reads, project), max_bytes=DEFAULT_MAX_ARTIFACT_BYTES,
+    )
+    if reads.untracked:
+        print(
+            f"vouch-mk2: {len(reads.untracked)} listed file(s) untracked by Git, counted but "
+            f"not named in the store: {_shown_names(reads.untracked)}",
+            file=sys.stderr,
+        )
+    return data
 
 
 def _record_evidence_handler(namespace: argparse.Namespace) -> int:
     command_argv = cast(list[str], namespace.command_argv)
     junit_report = cast(bool, namespace.junit_report)
-    if junit_report and sum(argument.count(JUNIT_TOKEN) for argument in command_argv) != 1:
+    reads_report = cast(bool, namespace.reads_report)
+    if junit_report and count_token(command_argv, JUNIT_TOKEN) != 1:
         print(
             "vouch-mk2: evidence.test-report-invalid: --junit-report requires "
             "exactly one {junit} token in the child argv",
+            file=sys.stderr,
+        )
+        return 2
+    if reads_report and count_token(command_argv, READS_TOKEN) != 1:
+        print(
+            f"vouch-mk2: {_READS_REPORT_INVALID}: --reads-report requires "
+            "exactly one {reads} token in the child argv",
             file=sys.stderr,
         )
         return 2
@@ -1214,15 +1310,22 @@ def _record_evidence_handler(namespace: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
     kind = EvidenceKind(namespace.kind)
+    collects_report = junit_report or reads_report
+    project: GitProject | None = None
+    directory = ""
     try:
+        if reads_report:
+            with _refused_as(_READS_REPORT_INVALID):
+                directory = os.getcwd()
+                project = open_git_project(namespace.project)
         # Report runs capture read-only; reportless runs capture under the writer lock,
         # as before this unit. Housekeeping is deferred so that pre-launch policy
         # refusals leave every store file but the lock untouched; a policy-free
         # reportless run sweeps under the lock before launching, as it did at open.
         with Store.open(
-            namespace.root, read_only=junit_report, sweep_orphans=False,
+            namespace.root, read_only=collects_report, sweep_orphans=False,
         ) as store:
-            with (nullcontext() if junit_report else store.write_locked()):
+            with (nullcontext() if collects_report else store.write_locked()):
                 snapshot = store.read_snapshot()
                 requested_unit = cast(UnitRef, namespace.unit)
                 resolved = snapshot.unit_ref(requested_unit)
@@ -1253,11 +1356,25 @@ def _record_evidence_handler(namespace: argparse.Namespace) -> int:
                         )
                     if requires_report(policy, kind) and not junit_report:
                         raise StoreError(f"{REPORT_REQUIRED.code}: {REPORT_REQUIRED.detail}")
-                if not junit_report:
+                    if requires_reads_report(policy) and not reads_report:
+                        raise StoreError(
+                            f"{READS_REPORT_REQUIRED.code}: {READS_REPORT_REQUIRED.detail}"
+                        )
+                if not collects_report:
                     store.sweep_locked_orphans()
-        returncode, report_data = _run_evidence_child(
+        returncode, report_data, listed_paths = _run_evidence_child(
             command_argv, json_output=namespace.json_output, junit_report=junit_report,
+            reads_report=reads_report,
         )
+        reads_data = None
+        if listed_paths is not None and project is not None:
+            # The command may have renamed the directory it ran in, removed it or hidden it.
+            with suppress(OSError):
+                directory = os.getcwd()
+            with _refused_as(_READS_REPORT_INVALID):
+                reads_data = _collect_reads(
+                    listed_paths, project, directory=directory, store_root=namespace.root,
+                )
     except StoreError as error:
         print(f"vouch-mk2: {error}", file=sys.stderr)
         return 2
@@ -1292,9 +1409,16 @@ def _record_evidence_handler(namespace: argparse.Namespace) -> int:
                         timespec="seconds"
                     ),
                     pack_digest=capture.test_set_digest,
-                    evidence_format=2 if report_data is None else TEST_REPORT_EVIDENCE_FORMAT,
+                    evidence_format=(
+                        READS_REPORT_EVIDENCE_FORMAT if reads_data is not None
+                        else TEST_REPORT_EVIDENCE_FORMAT if report_data is not None
+                        else 2
+                    ),
                     test_report=(
                         "" if report_data is None else digest_of(ArtifactKind.TEST_REPORT, report_data)
+                    ),
+                    reads_report=(
+                        "" if reads_data is None else digest_of(ArtifactKind.READS_REPORT, reads_data)
                     ),
                 )
                 if policy is not None:
@@ -1317,9 +1441,11 @@ def _record_evidence_handler(namespace: argparse.Namespace) -> int:
                         if violation is not None:
                             raise StoreError(f"{violation.code}: {violation.detail}")
                     store.sweep_locked_orphans()
-                report_options = (
-                    {} if report_data is None else {"test_report_data": report_data}
-                )
+                report_options: dict[str, bytes] = {}
+                if report_data is not None:
+                    report_options["test_report_data"] = report_data
+                if reads_data is not None:
+                    report_options["reads_report_data"] = reads_data
                 digest = record_evidence(
                     store,
                     event,
@@ -1789,6 +1915,33 @@ def _effect_unit_name(unit: Unit) -> str:
     return unit.name
 
 
+def _reads_lines(reads: ReadsComparison) -> list[str]:
+    unbound = reads["unbound"]
+
+    def counted(items: list[UnboundRead], what: str) -> list[str]:
+        if not items:
+            return []
+        test_side = [item["path"] for item in items if item["test_side"]]
+        suffix = f" (test side: {_shown_names(test_side)})" if test_side else ""
+        return [f"{len(items)} unbound {what}{suffix}"]
+
+    removed = [item for item in unbound if item["since_red"] == "removed"]
+    lines = [
+        f"{reads['listed']} listed by GREEN's report, "
+        f"{len(unbound) - len(removed)} bound by no active pack"
+    ]
+    if not reads["compared_with_red"]:
+        lines.append("RED has no reads report to compare with")
+    changed = [item for item in unbound if item["since_red"] == "changed"]
+    added = [item for item in unbound if item["since_red"] == "added"]
+    lines += counted(changed, "changed since RED's report")
+    lines += counted(added, "only in GREEN's report")
+    lines += counted(removed, "only in RED's report")
+    if untracked := reads["unlisted"]["untracked"]:
+        lines.append(f"{untracked} untracked by Git, counted but not named")
+    return lines
+
+
 def _show_evidence(root: str, json_output: bool, unit_ref: UnitRef | None) -> int:
     try:
         with Store.open(root, read_only=True) as store:
@@ -1823,6 +1976,9 @@ def _show_evidence(root: str, json_output: bool, unit_ref: UnitRef | None) -> in
             comparison = unit["test_comparison"]
             if comparison is not None:
                 print(f"  tests: {comparison['relation']}")
+            if unit["reads"] is not None:
+                for line in _reads_lines(unit["reads"]):
+                    print(f"  reads: {line}")
             for note in unit["notes"]:
                 print(f"  {note}")
     return 1 if any(unit["chain_error"] for unit in units) else 0
@@ -2019,6 +2175,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         command_argv=[],
         redact_arg=[],
         junit_report=False,
+        reads_report=False,
         tree="",
         exclude=[],
         tier=Tier.LIGHTWEIGHT.value,
@@ -2030,7 +2187,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if not isinstance(parsed, _Arguments):
         raise TypeError("argparse returned an unexpected namespace type")
     if evidence_argv is not None:
-        if not evidence_argv and not parsed.junit_report:
+        if not evidence_argv and not parsed.junit_report and not parsed.reads_report:
             parser.error("record-evidence requires -- <argv...>")
         parsed.command_argv = evidence_argv
 

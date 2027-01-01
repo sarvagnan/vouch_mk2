@@ -17,12 +17,12 @@ import json
 import re
 import shlex
 import types
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import fields, is_dataclass
 from enum import Enum
 from typing import assert_never, cast, get_args, get_origin, get_type_hints
 
-from vouch_mk2.core.evidence_policy import JUNIT_TOKEN
+from vouch_mk2.core.evidence_policy import JUNIT_TOKEN, READS_TOKEN, count_token
 from vouch_mk2.core.invariants import (
     valid_command_line,
     valid_unit_identifier,
@@ -52,6 +52,8 @@ from vouch_mk2.core.model import (
     PackEntry,
     PackInventory,
     PackRebound,
+    READS_REPORT_EVIDENCE_FORMAT,
+    ReadsReport,
     Release,
     ReleaseArchetype,
     ReleaseState,
@@ -63,6 +65,7 @@ from vouch_mk2.core.model import (
     Unit,
     UnitRef,
     UnitStatus,
+    UnlistedReads,
 )
 from vouch_mk2.core import events as event_module
 from vouch_mk2.core.events import Event, EventRecord
@@ -81,8 +84,9 @@ from vouch_mk2.store.paths import RelPath
 
 
 CURRENT_STATE_FORMAT = 7
-CURRENT_EVIDENCE_FORMAT = TEST_REPORT_EVIDENCE_FORMAT
+CURRENT_EVIDENCE_FORMAT = READS_REPORT_EVIDENCE_FORMAT
 MAX_TEST_REPORT_CASES = 100_000
+_REPORT_FIELDS = frozenset({"test_report", "reads_report"})
 
 
 def _canonical_json(document: object) -> bytes:
@@ -106,12 +110,12 @@ def _event_wire_value(value: object) -> object:
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, EvidenceEvent):
-        report_fields = _test_report_fields(value)
+        report_fields = _report_fields(value)
         return {
             **{
                 field.name: _event_wire_value(getattr(value, field.name))
                 for field in fields(value)
-                if field.name != "test_report"
+                if field.name not in _REPORT_FIELDS
             },
             **report_fields,
         }
@@ -318,12 +322,41 @@ def encode_snapshot(snapshot: Snapshot) -> bytes:
     return _canonical_json(document)
 
 
-def _test_report_fields(event: EvidenceEvent) -> dict[str, str]:
-    if event.evidence_format == TEST_REPORT_EVIDENCE_FORMAT:
-        return {"test_report": _digest(event.test_report, "test_report")}
-    if event.test_report:
-        raise StoreError("only format-3 evidence can carry test_report")
-    return {}
+def _format_report_fields(evidence_format: int) -> frozenset[str]:
+    """The report fields a record of this evidence format spells out."""
+    if evidence_format == READS_REPORT_EVIDENCE_FORMAT:
+        return _REPORT_FIELDS
+    if evidence_format == TEST_REPORT_EVIDENCE_FORMAT:
+        return frozenset({"test_report"})
+    return frozenset()
+
+
+def _report_fields(event: EvidenceEvent) -> dict[str, str]:
+    names = _format_report_fields(event.evidence_format)
+    if event.test_report and "test_report" not in names:
+        raise StoreError("only format-3 and format-4 evidence can carry test_report")
+    if event.reads_report and "reads_report" not in names:
+        raise StoreError("only format-4 evidence can carry reads_report")
+    return _decode_report_fields(
+        {"test_report": event.test_report, "reads_report": event.reads_report},
+        event.evidence_format, "",
+    )
+
+
+def _decode_report_fields(
+    obj: Mapping[str, object], evidence_format: int, path: str,
+) -> dict[str, str]:
+    """Check the report digests a record of this format spells out; only format 4's test
+    report may be empty."""
+    return {
+        name: _digest(
+            obj[name], _child(path, name),
+            allow_empty=(
+                name == "test_report" and evidence_format == READS_REPORT_EVIDENCE_FORMAT
+            ),
+        )
+        for name in sorted(_format_report_fields(evidence_format))
+    }
 
 
 def encode_evidence_event(event: EvidenceEvent) -> bytes:
@@ -336,15 +369,15 @@ def encode_evidence_event(event: EvidenceEvent) -> bytes:
             "sequence": event.sequence,
             "unit": {"name": event.unit.name, "version": event.unit.version},
     }
-    body.update(_test_report_fields(event))
+    body.update(_report_fields(event))
     if event.evidence_format == 1:
         if event.pack_digest:
             raise StoreError("legacy evidence format cannot carry pack_digest")
         return _canonical_json(body)
-    if event.evidence_format not in (2, CURRENT_EVIDENCE_FORMAT):
+    if not 2 <= event.evidence_format <= CURRENT_EVIDENCE_FORMAT:
         raise StoreError(
             f"unsupported evidence format {event.evidence_format}; "
-            f"expected 2 or {CURRENT_EVIDENCE_FORMAT}"
+            f"expected 2 to {CURRENT_EVIDENCE_FORMAT}"
         )
     body["evidence_format"] = event.evidence_format
     body["pack_digest"] = event.pack_digest
@@ -373,6 +406,16 @@ def encode_test_report(report: TestReport, *, max_bytes: int) -> bytes:
             separator = b","
         encoded.write(b"}\n")
         return encoded.getvalue()
+
+
+def encode_reads_report(report: ReadsReport, *, max_bytes: int) -> bytes:
+    """Encode the canonical reads report, refusing one over the artifact bound."""
+    encoded = _canonical_json(
+        {"files": report["files"], "unlisted": {**report["unlisted"]}}
+    )
+    if len(encoded) > max_bytes:
+        raise StoreError(f"encoded reads report exceeds the {max_bytes}-byte artifact bound")
+    return encoded
 
 
 def encode_bundle_inventory(inventory: BundleInventory) -> bytes:
@@ -529,7 +572,11 @@ def decode_evidence_policy_file(data: bytes) -> EvidencePolicy:
         value = _decode_json(data, "evidence-policy file")
     except (ValueError, RecursionError) as error:
         raise DecodeError(f"$: invalid JSON: {error}") from error
-    return _decode_evidence_policy(value, "")
+    policy = _decode_evidence_policy(value, "")
+    # Only a new file is held to this: an inventory frozen before D-64 may repeat the token.
+    if count_token(policy.command, READS_TOKEN) > 1:
+        raise DecodeError(f"command: expected at most one {READS_TOKEN} token")
+    return policy
 
 
 def _evidence_policy_object(policy: EvidencePolicy) -> dict[str, object]:
@@ -1244,14 +1291,12 @@ def _decode_event_value(value: object, annotation: object, path: str) -> object:
             raw = _object(value, path)
             format_path = _child(path, "evidence_format")
             evidence_format = _integer(raw.get("evidence_format"), format_path)
-            report_path = _child(path, "test_report")
-            if evidence_format == TEST_REPORT_EVIDENCE_FORMAT:
-                obj = _fields(raw, path, names)
-                _digest(obj["test_report"], report_path)
-            elif evidence_format in (1, 2):
-                obj = {**_fields(raw, path, names - {"test_report"}), "test_report": ""}
-            else:
+            if not 1 <= evidence_format <= CURRENT_EVIDENCE_FORMAT:
                 raise DecodeError(f"{format_path}: unsupported version {evidence_format}")
+            absent = _REPORT_FIELDS - _format_report_fields(evidence_format)
+            obj = _fields(raw, path, names - absent)
+            _decode_report_fields(obj, evidence_format, path)
+            obj = {**obj, **dict.fromkeys(absent, "")}
         elif annotation is event_module.AnchorAdvanced:
             # Only the pre-unit shape may omit the version. An explicit empty
             # version is neither a legacy record nor an exact reference.
@@ -1728,14 +1773,12 @@ def decode_evidence_event(data: bytes) -> EvidenceEvent:
     required = _LEGACY_EVIDENCE_EVENT_FIELDS
     if not legacy:
         evidence_format = _integer(raw["evidence_format"], "evidence_format")
-        if evidence_format not in (2, CURRENT_EVIDENCE_FORMAT):
+        if not 2 <= evidence_format <= CURRENT_EVIDENCE_FORMAT:
             raise DecodeError(
-                f"evidence_format: expected 2 or {CURRENT_EVIDENCE_FORMAT}; "
+                f"evidence_format: expected 2 to {CURRENT_EVIDENCE_FORMAT}; "
                 f"format {evidence_format} is not supported"
             )
-        required = _EVIDENCE_EVENT_FIELDS
-        if evidence_format == TEST_REPORT_EVIDENCE_FORMAT:
-            required |= {"test_report"}
+        required = _EVIDENCE_EVENT_FIELDS | _format_report_fields(evidence_format)
     obj = _fields(raw, "", required)
     sequence = _integer(obj["sequence"], "sequence")
     if sequence < 1:
@@ -1745,6 +1788,7 @@ def decode_evidence_event(data: bytes) -> EvidenceEvent:
         raise DecodeError(
             "command_line: expected 1..4096 printable characters"
         )
+    reports = _decode_report_fields(obj, evidence_format, "")
     event = EvidenceEvent(
         unit=_decode_unit_ref(obj["unit"], "unit"),
         sequence=sequence,
@@ -1759,11 +1803,8 @@ def decode_evidence_event(data: bytes) -> EvidenceEvent:
             else _digest(obj["pack_digest"], "pack_digest", allow_empty=True)
         ),
         evidence_format=evidence_format,
-        test_report=(
-            _digest(obj["test_report"], "test_report")
-            if evidence_format == TEST_REPORT_EVIDENCE_FORMAT
-            else ""
-        ),
+        test_report=reports.get("test_report", ""),
+        reads_report=reports.get("reads_report", ""),
     )
     if not valid_unit_identifier(event.unit.name) or not valid_unit_identifier(
         event.unit.version
@@ -1797,6 +1838,43 @@ def decode_test_report(data: bytes) -> TestReport:
         raise DecodeError("$: non-canonical test report encoding") from error
     if canonical != data:
         raise DecodeError("$: non-canonical test report encoding")
+    return report
+
+
+def _count(value: object, path: str) -> int:
+    count = _integer(value, path)
+    if count < 0:
+        raise DecodeError(f"{path}: must not be negative")
+    return count
+
+
+def decode_reads_report(data: bytes) -> ReadsReport:
+    try:
+        raw = _decode_json(data, "reads report")
+    except (RecursionError, ValueError) as error:
+        raise DecodeError("$: invalid reads report JSON") from error
+    obj = _fields(raw, "", frozenset({"files", "unlisted"}))
+    files: dict[str, str] = {}
+    for name, digest in _object(obj["files"], "files").items():
+        try:
+            RelPath.parse(name)
+        except StoreError as error:
+            raise DecodeError(f"files: {error}") from error
+        files[name] = _digest(digest, f"files[{name!r}]")
+    counts = _fields(obj["unlisted"], "unlisted", UnlistedReads.__required_keys__)
+    report: ReadsReport = {
+        "files": files,
+        "unlisted": {
+            "ignored": _count(counts["ignored"], "unlisted.ignored"),
+            "outside": _count(counts["outside"], "unlisted.outside"),
+            "store": _count(counts["store"], "unlisted.store"),
+            "unreadable": _count(counts["unreadable"], "unlisted.unreadable"),
+            "untracked": _count(counts["untracked"], "unlisted.untracked"),
+        },
+    }
+    # Canonical JSON sorts the paths, so this also refuses any other order.
+    if _canonical_json(report) != data:
+        raise DecodeError("$: non-canonical reads report encoding")
     return report
 
 

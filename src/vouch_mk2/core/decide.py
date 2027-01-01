@@ -119,6 +119,7 @@ from vouch_mk2.core.model import (
     CiException,
     PackRebound,
     Release,
+    READS_REPORT_EVIDENCE_FORMAT,
     ReleaseArchetype,
     ReleaseState,
     Snapshot,
@@ -1146,7 +1147,9 @@ def _decide_record_evidence(
             f"evidence pack digest does not match unit {event.unit.label()!r}'s "
             "current acceptance test-set digest",
         )
-    if event.evidence_format not in (2, TEST_REPORT_EVIDENCE_FORMAT):
+    if event.evidence_format not in (
+        2, TEST_REPORT_EVIDENCE_FORMAT, READS_REPORT_EVIDENCE_FORMAT,
+    ):
         return _refuse(
             "evidence.format-legacy",
             "legacy evidence objects are readable history but cannot be recorded anew",
@@ -1155,10 +1158,22 @@ def _decide_record_evidence(
         (event.evidence_format == TEST_REPORT_EVIDENCE_FORMAT
          and not _valid_digest(event.test_report))
         or (event.evidence_format == 2 and event.test_report)
+        or (event.evidence_format == READS_REPORT_EVIDENCE_FORMAT
+            and event.test_report and not _valid_digest(event.test_report))
     ):
         return _refuse(
             "evidence.test-report-invalid",
-            "format-3 evidence requires a test report digest; format 2 omits it",
+            "format-3 evidence requires a test report digest; format 2 omits it; "
+            "format 4 may omit it",
+        )
+    if (
+        not _valid_digest(event.reads_report)
+        if event.evidence_format == READS_REPORT_EVIDENCE_FORMAT
+        else event.reads_report
+    ):
+        return _refuse(
+            "evidence.reads-report-invalid",
+            "format-4 evidence requires a reads report digest; older formats omit it",
         )
     if not valid_command_line(event.command_line):
         return _refuse(

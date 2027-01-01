@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from typing import Literal, TypedDict
 
 from vouch_mk2.core.invariants import current_pack_evidence_is_green
 from vouch_mk2.core.model import (
-    EvidenceEvent, EvidenceKind, Snapshot, TestOutcome, TestReport, Unit,
+    EvidenceEvent, EvidenceKind, ReadsReport, Snapshot, TestOutcome, TestReport, Unit,
+    UnlistedReads,
 )
+
+
+_RUNNER_CONFIGURATION = frozenset({
+    "conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml", "setup.cfg", "tox.ini",
+    "package.json",
+})
+_RUNNER_CONFIGURATION_PREFIXES = ("jest.config.", "vitest.config.", "vite.config.")
 
 
 class EvidenceRecordView(TypedDict):
@@ -21,6 +29,7 @@ class EvidenceRecordView(TypedDict):
     digest: str
     counts: Literal["red", "green", ""]
     test_report: str
+    reads_report: str
 
 
 class TestComparison(TypedDict):
@@ -28,6 +37,19 @@ class TestComparison(TypedDict):
     red_only: list[str]
     green_only: list[str]
     red_failures_not_passed: list[str]
+
+
+class UnboundRead(TypedDict):
+    path: str
+    since_red: Literal["changed", "unchanged", "added", "removed", ""]
+    test_side: bool
+
+
+class ReadsComparison(TypedDict):
+    compared_with_red: bool
+    listed: int
+    unlisted: UnlistedReads
+    unbound: list[UnboundRead]
 
 
 class UnitEvidenceView(TypedDict):
@@ -39,6 +61,7 @@ class UnitEvidenceView(TypedDict):
     notes: list[str]
     chain_error: str
     test_comparison: TestComparison | None
+    reads: ReadsComparison | None
 
 
 class EvidenceView(TypedDict):
@@ -90,6 +113,58 @@ def _compare_reports(red: TestReport, green: TestReport) -> TestComparison:
     }
 
 
+def _is_test_side(path: str, test_directories: tuple[str, ...]) -> bool:
+    name = path.rpartition("/")[2]
+    return (
+        name in _RUNNER_CONFIGURATION
+        or name.startswith(_RUNNER_CONFIGURATION_PREFIXES)
+        or path.startswith(test_directories)
+    )
+
+
+def compare_reads(
+    green: ReadsReport,
+    red: ReadsReport | None,
+    *,
+    bound_paths: Collection[str],
+    test_paths: Collection[str],
+) -> ReadsComparison:
+    """Compare the files GREEN's report lists and no active pack binds with RED's.
+
+    ``bound_paths`` are those of every active pack; ``test_paths`` are the unit's own bound
+    test files.
+    """
+    green_files = green["files"]
+    red_files: dict[str, str] = {} if red is None else red["files"]
+    # A test at the project root would make every file test-side, so it adds no directory.
+    test_directories = tuple({
+        directory + "/" for path in test_paths if (directory := path.rpartition("/")[0])
+    })
+
+    def since_red(path: str) -> Literal["changed", "unchanged", "added", "removed", ""]:
+        if red is None:
+            return ""
+        if path not in red_files:
+            return "added"
+        if path not in green_files:
+            return "removed"
+        return "unchanged" if red_files[path] == green_files[path] else "changed"
+
+    return {
+        "compared_with_red": red is not None,
+        "listed": len(green_files),
+        "unlisted": green["unlisted"],
+        "unbound": [
+            {
+                "path": path,
+                "since_red": since_red(path),
+                "test_side": _is_test_side(path, test_directories),
+            }
+            for path in sorted((green_files.keys() | red_files.keys()).difference(bound_paths))
+        ],
+    }
+
+
 def project_unit_evidence(
     snapshot: Snapshot,
     unit: Unit,
@@ -97,6 +172,7 @@ def project_unit_evidence(
     *,
     chain_error: str = "",
     reports: Mapping[str, TestReport] | None = None,
+    reads: ReadsComparison | None = None,
 ) -> UnitEvidenceView:
     current_green = current_pack_evidence_is_green(snapshot, unit)
     test_set = unit.acceptance_test_set_digest
@@ -131,6 +207,7 @@ def project_unit_evidence(
             "digest": digest,
             "counts": counts,
             "test_report": event.test_report,
+            "reads_report": event.reads_report,
         })
     return {
         "unit": unit.ref().label(),
@@ -141,4 +218,5 @@ def project_unit_evidence(
         "notes": notes,
         "chain_error": chain_error,
         "test_comparison": comparison,
+        "reads": reads,
     }

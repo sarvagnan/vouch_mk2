@@ -12,6 +12,7 @@ import tempfile
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from typing import IO
 
 from vouch_mk2.core.decide import Refused
 from vouch_mk2.core.events import EventRecord
@@ -29,6 +30,7 @@ _FILE_READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
 _FILE_WRITE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
 _SAFE_GIT_MODE = b"100644"
 _MAX_GIT_OUTPUT = DEFAULT_MAX_ARTIFACT_BYTES
+_MAX_GIT_DETAIL = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,8 +41,26 @@ class _IndexEntry:
     path: bytes
 
 
-def _git_output(repository: str, *arguments: bytes) -> bytes:
-    """Run one fixed Git plumbing command without a shell and bound its output."""
+def _git_output(
+    repository: str, *arguments: bytes, environment: Mapping[str, str] | None = None,
+) -> bytes:
+    """Run one fixed Git plumbing command without a shell and bound its output.
+
+    Only standard output is returned: warnings and GIT_TRACE lines go to standard error.
+    """
+    try:
+        with tempfile.TemporaryFile() as diagnostics:
+            return _bounded_git_output(repository, arguments, environment, diagnostics)
+    except OSError as error:
+        raise StoreError(f"git.command-failed: cannot run Git: {error}") from error
+
+
+def _bounded_git_output(
+    repository: str,
+    arguments: tuple[bytes, ...],
+    environment: Mapping[str, str] | None,
+    diagnostics: IO[bytes],
+) -> bytes:
     command = (
         b"git",
         b"--no-replace-objects",
@@ -53,7 +73,8 @@ def _git_output(repository: str, *arguments: bytes) -> bytes:
             command,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=diagnostics,
+            env=environment,
         )
     except OSError as error:
         raise StoreError(f"git.command-failed: cannot start Git: {error}") from error
@@ -73,7 +94,9 @@ def _git_output(repository: str, *arguments: bytes) -> bytes:
     finally:
         process.stdout.close()
     if return_code != 0:
-        detail = output.decode("utf-8", errors="replace").strip()
+        size = diagnostics.seek(0, os.SEEK_END)
+        diagnostics.seek(max(0, size - _MAX_GIT_DETAIL))
+        detail = diagnostics.read().decode("utf-8", errors="replace").strip()
         raise StoreError(
             f"git.command-failed: Git exited {return_code}"
             + (f": {detail}" if detail else "")
