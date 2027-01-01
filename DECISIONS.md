@@ -2508,3 +2508,59 @@ search-only directory without syncing it, or closing the bead). Unit `search-wal
   failure for a directory without search permission or a target directory without read
   permission. A directory the walk creates is created as before; creating one still needs write
   and search permission on its parent.
+
+## D-64 — Evidence can record which project files a command read, from a report the command writes, and `show-evidence` names the test-side files no pack binds (2027-01-01)
+
+**Status:** decided 2027-01-01 by the user (an idea brief measured against mk2 first; a candidate
+of `vouch_mk2-inv`). Answers: build it as a unit, although the measurements suggested waiting;
+name changed fixtures and test configuration in text, count the rest, and keep the full list in
+`--json`; do not say when a file has changed since GREEN; future mk2 packs bind fixtures that
+hold expected results, but not `pyproject.toml` or `tests/conftest.py`; future mk2 packs require
+JUnit reports (D-54). One unit, `reads-report@1`. It is taken now, before the pilot and
+`release@1`; D-24's order for everything else stands.
+
+- **The finding.** `docs/claim-boundary.md` warns that runner configuration can deselect a bound
+  test and says to bind those files too, but nothing shows when someone has not. Measured on
+  `d2e22dd`: all 108 of mk2's test files read `tests/conftest.py` and `pyproject.toml`, which no
+  active pack binds, and 13 read fixtures no active pack binds, among them expected results. A
+  `conftest.py` that patches the code under test between RED and GREEN leaves the JUnit
+  comparison (D-52) equal. In a replay of 20 past units, nearly all unbound files that changed
+  between RED and GREEN were documentation the unit meant to change, so the text output names
+  only test-side files.
+- **Recording.** `record-evidence --reads-report ... -- <argv>` works like `--junit-report`: the
+  literal token `{reads}` occurs exactly once in the child argv, Vouch replaces it with a path in
+  a private directory, and afterwards reads what the command wrote there: paths, each ended by a
+  NUL byte. Vouch stays independent of the language (D-2); each project supplies its own
+  recorder. The project root is `--project` (default: the current directory), as for `freeze`.
+  A missing or malformed report refuses the recording, exit 2, nothing written.
+- **What is stored.** For each listed file that Git tracks in the project, its project-relative
+  path and the SHA-256 of its content after the command exited. Everything else is only counted:
+  files outside the project, in the store, untracked, otherwise ignored, or unreadable. Evidence
+  is committed, and a stored hash of an ignored `.env` holding a 4-digit key gave the key back in
+  a prototype, so for a listed file Git does not track the report adds only a count to the
+  store, never its name or hash.
+  `record-evidence` prints the names of untracked files on standard error, so that a new test
+  file is noticed. A project Git does not manage cannot use the option.
+- **Storage.** A content-addressed reads-report object, named by evidence format 4, which may
+  also name a test report. Formats 1 to 3 and their event-log records keep their exact bytes.
+  Chain checks, `show-evidence` and merges treat the object as part of the record. A release
+  older than this one cannot read a format-4 record (a declared store action).
+- **Reporting.** When D-49 marks a GREEN that counts and it has a reads report, `show-evidence`
+  compares the files no active pack binds with the counted RED's reads report: changed, added,
+  removed or unchanged. Text gives the counts and names the test-side files among the first
+  three: files under the directory of one of the unit's bound test files, and a fixed list of
+  runner configuration names. `--json` lists every unbound file. Report only: no gate, check or
+  refusal depends on which files a report lists.
+- **Bound commands (D-54).** A bound command may contain `{reads}` once, and then
+  `--reads-report` is required, as `--junit-report` is for `{junit}`. In a command frozen earlier
+  that repeats the token, it stays literal. `reports: "required"` still means JUnit reports.
+- **The claim.** The list is the command's claim, like the exit status. It can be incomplete (a
+  program the recorder does not see, a file looked for and not found) and hashes describe the
+  files after the command exited, so it is never "the unit's dependencies" and never a reason to
+  skip a test (ADR-0004).
+- **mk2's own recorder.** `scripts/reads_hook/sitecustomize.py`, a Python audit hook switched on
+  by `PYTHONPATH` and `READS_OUT`, and `scripts/unbound_reads.py`, which lists the files a pytest
+  run reads that no active pack binds, for the owner to run before freezing a pack. Neither is in
+  the lock.
+- **Out of scope.** Requiring a reads report by policy or tier. Reusing results. Noticing changes
+  after GREEN. Recorders for other languages. Binding anything automatically.
